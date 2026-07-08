@@ -8,6 +8,22 @@ from request_helper import Requester
 from typing import Annotated
 
 
+def strip_png_prefix(buf: bytes) -> bytes:
+    # vibeplayer/streamhg hide the real MPEG-TS after a tiny PNG stub (a ~70-byte
+    # PNG container, then the .ts payload). Walk the PNG chunks to IEND and return
+    # the bytes after it (the TS). If the layout is unexpected, return as-is.
+    if buf[:8] != b"\x89PNG\r\n\x1a\n":
+        return buf
+    pos, n = 8, len(buf)
+    while pos + 8 <= n:
+        length = int.from_bytes(buf[pos:pos + 4], "big")
+        ctype = buf[pos + 4:pos + 8]
+        pos += 8 + length + 4  # 8-byte (length+type) header + data + 4-byte CRC
+        if ctype == b"IEND":
+            return buf[pos:] if pos <= n else buf
+    return buf
+
+
 async def cors(request: Request, origins, method="GET") -> Response:
     current_domain = request.headers.get("origin")
     if current_domain is None:
@@ -69,38 +85,64 @@ async def cors(request: Request, origins, method="GET") -> Response:
         headers.pop(key, None)
 
     # Some providers (e.g. miku) serve HLS playlists with a .txt extension, so
-    # the URL check alone misses them — also sniff the body for the #EXTM3U tag.
-    looks_like_m3u8 = isinstance(content, (bytes, bytearray)) and content[:64].lstrip()[:7] == b"#EXTM3U"
-    if (file_type == "m3u8" or ".m3u8" in url or looks_like_m3u8) and code != 404:
-        content = content.decode("utf-8")
-        # Ad segments injected by the source point at these CDNs / paths and are
-        # IP-signed, so they 403 through the proxy and break HLS playback. Drop
-        # each ad segment line along with its preceding #EXTINF (and any lone
-        # #EXT-X-DISCONTINUITY) so the playlist stays valid.
-        ad_markers = ("ad-site-i18n", "ad-site-sign", "ibyteimg.com", "/ad-site-")
+    # the URL check alone misses them — also sniff the body for the #EXTM3U tag,
+    # tolerating a UTF-8 BOM and leading whitespace.
+    sniff_head = (
+        bytes(content[:256]).lstrip(b"\xef\xbb\xbf").lstrip()
+        if isinstance(content, (bytes, bytearray)) else b""
+    )
+    looks_like_m3u8 = sniff_head.startswith(b"#EXTM3U")
+    # A Cloudflare/anti-bot challenge or any HTML error page must never be parsed
+    # as a playlist — otherwise every HTML line gets mangled into a bogus proxied
+    # URL (Cloudflare-gated CDNs like mewstream.buzz return such pages on block).
+    looks_like_html = sniff_head[:1] == b"<"
+
+    # vibeplayer/streamhg serve their REAL .ts segments as PNG-disguised files on
+    # an ad-image CDN (ibyteimg.com /obj/ad-site-i18n/...): a small PNG stub then
+    # the actual MPEG-TS. So these markers are media segments, not ads — they must
+    # be passed through (and PNG-stripped below), and must NOT be treated as nested
+    # playlists even though their URLs are extensionless.
+    segment_markers = ("ad-site-i18n", "ad-site-sign", "ibyteimg.com", "/ad-site-")
+
+    def child_link(target):
+        # Forward the same headers onto child requests, and flag nested playlists
+        # with type=m3u8 so they get rewritten too even when their URL/extension
+        # hides the type (e.g. variant playlists named index-f1-v1-a1.txt). Real
+        # media segments (.ts/.mp4/.m4s/... and the extensionless PNG-wrapped
+        # segments above) are left without the flag so their binary bodies are
+        # passed through untouched.
+        leaf = target.split("?")[0].split("#")[0].lower().rsplit("/", 1)[-1]
+        is_segment = any(m in target for m in segment_markers)
+        is_playlist = not is_segment and (
+            leaf.endswith(".m3u8") or leaf.endswith(".txt") or "." not in leaf
+        )
+        return main_url + requested.safe_sub(target) + child_suffix + ("&type=m3u8" if is_playlist else "")
+
+    if (file_type == "m3u8" or ".m3u8" in url or looks_like_m3u8) and code != 404 and not looks_like_html:
+        content = content.decode("utf-8", "replace")
         out_lines = []
         for line in content.split("\n"):
-            stripped = line.strip()
-            if stripped and not stripped.startswith("#") and any(m in line for m in ad_markers):
-                while out_lines and out_lines[-1].strip().startswith(("#EXTINF", "#EXT-X-DISCONTINUITY")):
-                    out_lines.pop()
-                continue
             if line.startswith("#"):
                 out_lines.append(line)
             elif line.startswith('/'):
-                out_lines.append(main_url + requested.safe_sub(requested.host + line) + child_suffix)
+                out_lines.append(child_link(requested.host + line))
             elif line.startswith('http'):
-                out_lines.append(main_url + requested.safe_sub(line) + child_suffix)
+                out_lines.append(child_link(line))
             elif line.strip(' '):
-                out_lines.append(main_url + requested.safe_sub(
+                out_lines.append(child_link(
                     requested.host +
                     '/'.join(str(requested.path).split('?')[0].split('/')[:-1]) +
                     '/' +
                     requested.safe_sub(line)
-                ) + child_suffix)
+                ))
             else:
                 out_lines.append(line)
         content = "\n".join(out_lines)
+    elif isinstance(content, (bytes, bytearray)) and bytes(content[:8]) == b"\x89PNG\r\n\x1a\n":
+        # PNG-disguised MPEG-TS segment: strip the PNG container so hls.js gets
+        # clean TS, and correct the (image/png) content type.
+        content = strip_png_prefix(bytes(content))
+        headers["Content-Type"] = "video/mp2t"
     if "location" in headers:
         if headers["location"].startswith("/"):
             headers["location"] = requested.host + headers["location"]
