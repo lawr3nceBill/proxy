@@ -4,3 +4,7 @@
 /static/private_assets/
 *.zip
 .vercel
+
+# python bytecode
+__pycache__/
+*.pyc
