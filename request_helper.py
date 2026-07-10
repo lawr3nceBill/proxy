@@ -1,6 +1,30 @@
 from urllib.parse import urlparse, parse_qs, quote, unquote
+import ipaddress
 import requests
 import json
+import socket
+
+
+def assert_public_target(url):
+    # SSRF guard: the proxy fetches arbitrary ?url= targets on behalf of
+    # visitors, so refuse anything that isn't a public http(s) address —
+    # otherwise a request like ?url=http://192.168.1.1 probes the home
+    # network the proxy runs in. is_global excludes loopback, RFC1918,
+    # link-local, CGNAT and reserved ranges in one check.
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"blocked target: scheme '{parsed.scheme}' not allowed")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("blocked target: no host in url")
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror:
+        raise ValueError(f"blocked target: cannot resolve '{host}'")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if not ip.is_global:
+            raise ValueError(f"blocked target: '{host}' resolves to non-public address")
 
 
 class Requester:
@@ -48,6 +72,7 @@ class Requester:
             self.req_url += "&" if "=" in self.req_url else ""
             self.req_url += self.query_string(additional_params)
         self.req_url = self.req_url.replace("%3F", "&").replace("%3f", "&").replace("%3D", "=").replace("%3d", "=").replace("%20", " ")
+        assert_public_target(self.req_url)
         print(f"getting {self.req_url} with")
         if method == "post":
             data = requests.post(self.req_url, headers=headers, data=data, timeout=35,
